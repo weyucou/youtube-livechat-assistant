@@ -17,10 +17,11 @@ Automated checks:
         3 GET /health returns 200 with {"status": "healthy"}
     Auth boundary:
         4 GET /channels/ while anonymous returns 401 (not 500)
-    Persistence (exposes the SQLite-on-Lambda blocker, #17):
-        5 GET /channels/<unknown>/accepting-requests returns 404 (not 500) —
-          a 500 here means the master DB is not readable on Lambda
+    Database read:
+        5 GET /channels/<unknown>/accepting-requests returns 404 (not 500)
 
+Every check is read-only, so a pass does not show that writes work: the
+SQLite-on-Lambda blocker (#17) leaves reads working while writes return 500.
 The authenticated admin flows (register channel, configure OAuth, submit
 requests) need a JWT and real channel data and are verified by hand.
 """
@@ -36,7 +37,7 @@ import ssl
 import sys
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import Request, build_opener
 
@@ -44,7 +45,7 @@ if TYPE_CHECKING:
     from http.client import HTTPMessage
 
 REQUEST_TIMEOUT_SECONDS = 15
-TLS_EXPIRY_WARNING_DAYS = 30
+TLS_EXPIRY_WARNING_DAYS = 30  # warns only; an expired certificate already fails the handshake
 UNKNOWN_CHANNEL_ID = "smoke-test-nonexistent-channel"
 
 HTTP_OK = 200
@@ -60,9 +61,7 @@ def _record(results: list, label: str, passed: bool, detail: str = "") -> None:
     results.append((label, passed, detail))
 
 
-def _get(
-    url: str, method: str = "GET", headers: dict | None = None
-) -> tuple[int, HTTPMessage | None, bytes]:
+def _get(url: str, method: str = "GET", headers: dict | None = None) -> tuple[int, HTTPMessage | None, bytes]:
     """Return (status, headers, body), surfacing errors as a status instead of raising."""
     req = Request(url, method=method, headers=headers or {})
     try:
@@ -70,8 +69,8 @@ def _get(
         return resp.status, resp.headers, resp.read()
     except HTTPError as exc:
         return exc.code, exc.headers, exc.read() if exc.fp else b""
-    except URLError as exc:
-        print(f"    (request error for {url}: {exc.reason})")
+    except OSError as exc:  # URLError, timeouts, connection resets
+        print(f"    (request error for {url}: {getattr(exc, 'reason', exc)})")
         return 0, None, b""
 
 
@@ -106,14 +105,12 @@ def check_tls(results: list, url: str) -> None:
         _record(results, "TLS certificate valid for host", False, f"{host}: {exc}")
         return
     not_after = cert.get("notAfter") if cert else None
-    expires_at = (
-        datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=UTC)
-        if not_after
-        else None
-    )
+    expires_at = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=UTC) if not_after else None
     days_left = (expires_at - datetime.now(tz=UTC)).days if expires_at else -1
-    passed = days_left > TLS_EXPIRY_WARNING_DAYS
-    _record(results, "TLS certificate valid for host", passed, f"expires_in_days={days_left}")
+    detail = f"expires_in_days={days_left}"
+    if 0 <= days_left <= TLS_EXPIRY_WARNING_DAYS:
+        detail += " (WARNING: expires soon)"
+    _record(results, "TLS certificate valid for host", days_left >= 0, detail)
 
 
 def check_health(results: list, base: str) -> None:
@@ -139,13 +136,11 @@ def check_channels_requires_auth(results: list, base: str) -> None:
 def check_accepting_requests_db_read(results: list, base: str) -> None:
     status, _, _ = _get(base + f"/channels/{UNKNOWN_CHANNEL_ID}/accepting-requests")
     # 404 = master DB read worked and the channel is absent (expected).
-    # 500 = the master DB is not readable on Lambda (the SQLite blocker, #17).
-    passed = status == HTTP_NOT_FOUND
-    hint = " — DB not readable on Lambda? see #17" if status == HTTP_SERVER_ERROR else ""
+    hint = " — master DB not readable?" if status == HTTP_SERVER_ERROR else ""
     _record(
         results,
-        "GET /channels/<unknown>/accepting-requests -> 404 (DB read OK)",
-        passed,
+        "GET /channels/<unknown>/accepting-requests -> 404 (DB read)",
+        status == HTTP_NOT_FOUND,
         f"status={status}{hint}",
     )
 
@@ -176,7 +171,7 @@ def main() -> int:
     print("\n--- Auth boundary ---")
     check_channels_requires_auth(results, base)
 
-    print("\n--- Persistence (SQLite-on-Lambda, #17) ---")
+    print("\n--- Database read ---")
     check_accepting_requests_db_read(results, base)
 
     passed = sum(1 for _, ok, _ in results if ok)
@@ -194,10 +189,7 @@ def main() -> int:
             json.dumps(
                 {
                     "api_url": base,
-                    "results": [
-                        {"label": label, "passed": ok, "detail": detail}
-                        for label, ok, detail in results
-                    ],
+                    "results": [{"label": label, "passed": ok, "detail": detail} for label, ok, detail in results],
                     "passed": passed,
                     "failed": failed,
                 }
